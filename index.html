@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Moira Oura Dashboard</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="app">
+      <section class="hero">
+        <div>
+          <p class="eyebrow">Oura data viewer</p>
+          <h1>Your ring data, readable.</h1>
+          <p class="lede">
+            Pull from Oura's official API or import JSON/CSV exports, keep everything in your
+            browser, and inspect sleep, readiness, activity, and recovery trends on desktop or mobile.
+          </p>
+        </div>
+        <label class="import-card">
+          <input id="fileInput" type="file" accept=".zip,.json,.csv,text/csv,application/json,application/zip" multiple />
+          <span class="import-icon">+</span>
+          <span class="import-title">Import Oura export</span>
+          <span class="import-copy">Choose ZIP, JSON, or CSV files from Membership Hub</span>
+        </label>
+      </section>
+
+      <section class="export-panel" aria-label="Membership Hub export">
+        <div>
+          <p class="eyebrow">Membership Hub</p>
+          <h2>Request your Oura export</h2>
+        </div>
+        <div class="export-actions">
+          <a id="requestExport" class="primary-link" href="https://membership.ouraring.com/data-export" target="_blank" rel="noreferrer">
+            Open data export
+          </a>
+          <p class="sync-status">
+            Sign in to Oura, request the export, then import the ZIP here once Oura makes it available.
+          </p>
+        </div>
+      </section>
+
+      <section class="agent-panel" aria-label="Automated Oura export agent">
+        <div>
+          <p class="eyebrow">Export agent</p>
+          <h2>Persistent-cookie automation</h2>
+        </div>
+        <div class="agent-grid">
+          <div class="control">
+            <label for="agentEmail">Email</label>
+            <input id="agentEmail" type="email" autocomplete="email" placeholder="you@example.com" />
+          </div>
+          <button id="saveAgentEmail" class="secondary-button">Save email</button>
+          <button id="clearAgentEmail" class="secondary-button">Clear</button>
+          <div class="control">
+            <label for="ouraOtp">Login code</label>
+            <input id="ouraOtp" inputmode="numeric" autocomplete="one-time-code" placeholder="Oura OTP" />
+          </div>
+          <button id="startAgent" class="primary-button">Start agent</button>
+          <button id="submitOtp" class="secondary-button">Submit OTP</button>
+          <button id="importLatest" class="secondary-button">Import latest</button>
+          <button id="uploadSelected" class="secondary-button">Upload selected</button>
+        </div>
+        <p id="agentStatus" class="sync-status">Agent status not loaded yet.</p>
+      </section>
+
+      <section class="api-panel" aria-label="Oura API sync">
+        <div>
+          <p class="eyebrow">Official API sync</p>
+          <h2>Pull daily summaries</h2>
+        </div>
+        <div class="api-grid">
+          <div class="control token-control">
+            <label for="ouraToken">Oura bearer token</label>
+            <input id="ouraToken" type="password" autocomplete="off" placeholder="Paste personal access token" />
+          </div>
+          <div class="control">
+            <label for="startDate">Start</label>
+            <input id="startDate" type="date" />
+          </div>
+          <div class="control">
+            <label for="endDate">End</label>
+            <input id="endDate" type="date" />
+          </div>
+          <button id="syncOura" class="primary-button">Sync Oura</button>
+        </div>
+        <p id="syncStatus" class="sync-status">
+          Use a personal access token from Oura Cloud. The token is used only for this browser request.
+        </p>
+      </section>
+
+      <section class="toolbar" aria-label="Dashboard filters">
+        <div class="control">
+          <label for="metricSelect">Metric</label>
+          <select id="metricSelect">
+            <option value="sleep_score">Sleep score</option>
+            <option value="readiness_score">Readiness score</option>
+            <option value="activity_score">Activity score</option>
+            <option value="resting_heart_rate">Resting HR</option>
+            <option value="hrv_balance">HRV</option>
+            <option value="temperature_deviation">Temp deviation</option>
+          </select>
+        </div>
+        <div class="segmented" role="group" aria-label="Date range">
+          <button class="range-button active" data-days="14">14d</button>
+          <button class="range-button" data-days="30">30d</button>
+          <button class="range-button" data-days="90">90d</button>
+          <button class="range-button" data-days="0">All</button>
+        </div>
+      </section>
+
+      <section class="stats" aria-label="Summary">
+        <article class="stat">
+          <span class="stat-label">Days loaded</span>
+          <strong id="daysLoaded">0</strong>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Average</span>
+          <strong id="metricAverage">-</strong>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Best day</span>
+          <strong id="bestDay">-</strong>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Latest</span>
+          <strong id="latestValue">-</strong>
+        </article>
+      </section>
+
+      <section class="chart-panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Trend</p>
+            <h2 id="chartTitle">Sleep score</h2>
+          </div>
+          <button id="loadSample" class="secondary-button">Load sample</button>
+        </div>
+        <canvas id="trendChart" width="1200" height="480" aria-label="Metric trend chart"></canvas>
+      </section>
+
+      <section class="table-panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Daily records</p>
+            <h2>Parsed data</h2>
+          </div>
+          <button id="clearData" class="secondary-button">Clear</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Sleep</th>
+                <th>Readiness</th>
+                <th>Activity</th>
+                <th>Resting HR</th>
+                <th>HRV</th>
+                <th>Temp</th>
+              </tr>
+            </thead>
+            <tbody id="dataRows">
+              <tr>
+                <td colspan="7" class="empty">Import an Oura export or load the sample data.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+    <script src="vendor/jszip.min.js"></script>
+    <script src="app.js?v=20260521-daily-only"></script>
+  </body>
+</html>

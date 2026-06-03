@@ -1,0 +1,13 @@
+{
+  "name": "moira-oura-dashboard",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "node --check app.js && node --check server/oura-agent.mjs",
+    "agent": "node server/oura-agent.mjs"
+  },
+  "dependencies": {
+    "playwright": "^1.53.0"
+  }
+}
