@@ -1,455 +1,371 @@
+// Moira's server: serves the dashboard and keeps your Oura data flowing into it.
+// Everything except the empty page itself needs MOIRA_AGENT_SECRET.
+import { createHash, timingSafeEqual } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
-import { createReadStream, existsSync } from "node:fs";
-import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { runMembershipExport } from "./membership-export.mjs";
+import { createOuraApi, OuraError } from "./oura-api.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const dataDir = path.join(rootDir, "data");
-const downloadsDir = path.join(rootDir, "downloads");
-const debugDir = path.join(dataDir, "debug");
-const profileDir = path.join(dataDir, "oura-profile");
-const stateFile = path.join(dataDir, "agent-state.json");
-const exportUrl = "https://membership.ouraring.com/data-export";
+const MB = 1024 * 1024;
+const LIMITS = { json: 64 * 1024, emailedExport: 36 * MB, upload: 256 * MB };
+const OTP_TIMEOUT = 10 * 60_000;
 
-const config = {
-  port: Number(process.env.PORT ?? 8096),
-  email: process.env.MOIRA_OURA_EMAIL ?? "",
-  secret: process.env.MOIRA_AGENT_SECRET ?? "",
-  allowEmailAuth: process.env.MOIRA_ALLOW_EMAIL_AUTH === "true",
-  headless: process.env.MOIRA_HEADLESS !== "false",
+// The only files that can be downloaded without the secret. Never serve the folder itself:
+// data/ holds your Oura login and downloads/ your health data.
+const PAGE = {
+  "/": ["index.html", "text/html; charset=utf-8"],
+  "/index.html": ["index.html", "text/html; charset=utf-8"],
+  "/app.js": ["app.js", "text/javascript; charset=utf-8"],
+  "/parser.js": ["parser.js", "text/javascript; charset=utf-8"],
+  "/styles.css": ["styles.css", "text/css; charset=utf-8"],
+  "/vendor/jszip.min.js": ["vendor/jszip.min.js", "text/javascript; charset=utf-8"],
+};
+const PAGE_HEADERS = {
+  "content-security-policy":
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; " +
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "cache-control": "no-cache",
 };
 
-const job = {
-  running: false,
-  phase: "idle",
-  message: "Idle",
-  email: config.email,
-  startedAt: null,
-  updatedAt: new Date().toISOString(),
-  lastDownload: null,
-  error: null,
-  lastEmailEvent: null,
-};
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
 
-let pendingOtp = null;
+export function configFrom(env) {
+  const publicUrl = (env.MOIRA_PUBLIC_URL ?? "").replace(/\/+$/, "");
+  return {
+    port: Number(env.PORT || 8096),
+    secret: env.MOIRA_AGENT_SECRET ?? "",
+    email: env.MOIRA_OURA_EMAIL ?? "",
+    headless: env.MOIRA_HEADLESS !== "false",
+    clientId: env.OURA_CLIENT_ID ?? "",
+    clientSecret: env.OURA_CLIENT_SECRET ?? "",
+    redirectUri: publicUrl && `${publicUrl}/moira-agent/oura/callback`,
+    dataDir: path.resolve(rootDir, env.MOIRA_DATA_DIR || "data"),
+    downloadsDir: path.resolve(rootDir, env.MOIRA_DOWNLOADS_DIR || "downloads"),
+  };
+}
 
-process.on("SIGTERM", () => process.exit(0));
+export async function createAgent(config, { fetch, runExport = runMembershipExport } = {}) {
+  if (config.secret.length < 16) {
+    throw new Error("Set MOIRA_AGENT_SECRET to at least 16 random characters, for example: openssl rand -hex 24");
+  }
 
-await mkdir(dataDir, { recursive: true });
-await mkdir(downloadsDir, { recursive: true });
-await mkdir(debugDir, { recursive: true });
-await loadState();
+  const { dataDir, downloadsDir } = config;
+  const debugDir = path.join(dataDir, "debug");
+  const stateFile = path.join(dataDir, "agent-state.json");
+  for (const dir of [dataDir, downloadsDir, debugDir]) await mkdir(dir, { recursive: true, mode: 0o700 });
 
-const server = http.createServer(async (request, response) => {
-  try {
-    const url = new URL(request.url, `http://${request.headers.host}`);
+  const oura = createOuraApi({ ...config, tokenFile: path.join(dataDir, "oura-tokens.json"), fetch });
+  const secretHash = sha256(config.secret);
+  const job = await loadJob();
+  let otp = null; // { resolve, reject } while a login is waiting for its code
+  let saving = Promise.resolve();
 
-    if (request.method === "GET" && url.pathname === "/health") {
-      return json(response, 200, { ok: true });
+  // ── Job ────────────────────────────────────────────────────────────────
+
+  async function loadJob() {
+    const saved = await readFile(stateFile, "utf8").then(JSON.parse).catch(() => ({}));
+    const fresh = { phase: "idle", message: "Idle", running: false, startedAt: null, lastEmailEvent: null };
+    const loaded = { updatedAt: new Date().toISOString() };
+    for (const key of Object.keys(fresh)) loaded[key] = saved[key] ?? fresh[key];
+    if (loaded.running) {
+      Object.assign(loaded, { running: false, phase: "interrupted", message: "The last export run was interrupted." });
     }
+    return loaded;
+  }
 
-    if (request.method === "GET" && url.pathname === "/status") {
-      await refreshLastDownload();
-      return json(response, 200, { job });
+  function setJob(phase, message, extra = {}) {
+    Object.assign(job, extra, { phase, message, updatedAt: new Date().toISOString() });
+    const text = JSON.stringify(job, null, 2);
+    saving = saving.then(() => writeFile(stateFile, text, { mode: 0o600 })).catch((error) => console.error(error));
+  }
+
+  function waitForOtp() {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("No login code arrived within 10 minutes.")), OTP_TIMEOUT);
+      otp = {
+        resolve: (code) => {
+          clearTimeout(timer);
+          otp = null;
+          resolve(code);
+        },
+        stop: () => {
+          clearTimeout(timer);
+          otp = null;
+        },
+      };
+    });
+  }
+
+  function startExport() {
+    if (!config.email) throw new HttpError(409, "Set MOIRA_OURA_EMAIL on the server first.");
+    if (job.running) throw new HttpError(409, "An export is already running.");
+    setJob("starting", "Opening the Oura browser session.", { running: true, startedAt: new Date().toISOString() });
+    runExport({
+      email: config.email,
+      headless: config.headless,
+      profileDir: path.join(dataDir, "oura-profile"),
+      downloadsDir,
+      debugDir,
+      safeFilename,
+      report: setJob,
+      waitForOtp,
+    })
+      .then((result) => {
+        const messages = {
+          downloaded: () => `Downloaded ${path.basename(result.path)}.`,
+          requested: () => "Export requested. Oura needs some time to prepare the file.",
+          pending: () => "Oura is still preparing the export.",
+        };
+        setJob(result.status, messages[result.status](), { running: false });
+      })
+      .catch((error) => {
+        console.error(error);
+        setJob("failed", error.message.split("\n")[0], { running: false });
+      })
+      .finally(() => otp?.stop());
+  }
+
+  // ── Exports on disk ────────────────────────────────────────────────────
+
+  async function latestExport() {
+    const found = [];
+    for (const name of await readdir(downloadsDir)) {
+      if (!name.toLowerCase().endsWith(".zip")) continue;
+      const file = path.join(downloadsDir, name);
+      const { mtime, size } = await stat(file);
+      found.push({ file, name, mtime, size });
     }
+    return found.sort((a, b) => b.mtime - a.mtime)[0] ?? null;
+  }
 
-    if (request.method === "POST" && url.pathname === "/start") {
-      if (!authorized(request)) return json(response, 401, { error: "Unauthorized" });
-      if (job.running) return json(response, 409, { error: "Export job is already running", job });
-      runExportJob().catch((error) => setJob("failed", error.message, { error: error.stack ?? error.message }));
-      return json(response, 202, { job });
+  /** Written aside first, so that a broken upload never becomes the latest export. */
+  async function storeExport(name, source) {
+    const target = path.join(downloadsDir, name);
+    const partial = `${target}.${process.pid}.${Date.now()}.part`;
+    try {
+      await pipeline(source, createWriteStream(partial, { mode: 0o600 }));
+      if (!(await isZip(partial))) throw new HttpError(400, "This is not a ZIP file.");
+      await rename(partial, target);
+    } catch (error) {
+      await rm(partial, { force: true });
+      throw error;
     }
+  }
 
-    if (request.method === "POST" && url.pathname === "/otp") {
-      if (!authorized(request)) return json(response, 401, { error: "Unauthorized" });
-      const body = await readJson(request);
-      const code = String(body.code ?? "").replace(/\D/g, "");
-      if (code.length < 4) return json(response, 400, { error: "OTP code must contain at least 4 digits" });
-      pendingOtp = code;
-      setJob("otp_received", "OTP received. Continuing login.");
-      return json(response, 200, { ok: true, job });
-    }
+  // ── Routes ─────────────────────────────────────────────────────────────
 
-    if (request.method === "POST" && url.pathname === "/email-event") {
-      if (!authorized(request)) return json(response, 401, { error: "Unauthorized" });
+  const routes = {
+    "GET /status": async (_request, response) => {
+      const latest = await latestExport();
+      json(response, 200, {
+        job,
+        latestExport: latest && { name: latest.name, at: latest.mtime.toISOString() },
+        oura: { configured: oura.configured, connected: await oura.connected() },
+      });
+    },
+
+    "POST /start": async (_request, response) => {
+      startExport();
+      json(response, 202, { job });
+    },
+
+    "POST /otp": async (request, response) => {
+      const code = String((await readJson(request)).code ?? "").replace(/\D/g, "");
+      if (code.length < 4 || code.length > 8) throw new HttpError(400, "A login code has 4 to 8 digits.");
+      if (!otp) throw new HttpError(409, "No login is waiting for a code.");
+      setJob("otp_received", "Login code received.");
+      otp.resolve(code);
+      json(response, 200, { job });
+    },
+
+    "POST /email-event": async (request, response) => {
       const body = await readJson(request);
       job.lastEmailEvent = {
         at: new Date().toISOString(),
         from: String(body.from ?? "").slice(0, 200),
         subject: String(body.subject ?? "").slice(0, 200),
-        codes: Number(body.codes ?? 0),
         ouraCode: Boolean(body.ouraCode),
         ouraReady: Boolean(body.ouraReady),
         attachmentReceived: Boolean(body.attachmentReceived),
       };
-      job.updatedAt = new Date().toISOString();
-      await saveState();
-      return json(response, 200, { ok: true });
-    }
+      setJob(job.phase, job.message);
+      json(response, 200, { ok: true });
+    },
 
-    if (request.method === "POST" && url.pathname === "/debug-export") {
-      if (!authorized(request)) return json(response, 401, { error: "Unauthorized" });
-      const body = await readJson(request);
-      const filename = safeFilename(body.filename || `debug-export-${Date.now()}.zip`);
-      const content = String(body.contentBase64 ?? "");
-      if (!content) return json(response, 400, { error: "Missing contentBase64" });
-      const target = path.join(downloadsDir, filename.endsWith(".zip") ? filename : `${filename}.zip`);
-      await writeFile(target, Buffer.from(content, "base64"));
-      setJob("debug_export_received", `Received ${path.basename(target)} by email.`, { lastDownload: target });
-      return json(response, 200, { ok: true, path: target });
-    }
+    // An export that the email worker found in a message.
+    "POST /debug-export": async (request, response) => {
+      const body = await readJson(request, LIMITS.emailedExport);
+      const name = zipName(body.filename);
+      await storeExport(name, [Buffer.from(String(body.contentBase64 ?? ""), "base64")]);
+      if (!job.running) setJob("export_received", `Received ${name} by email.`);
+      json(response, 200, { job });
+    },
 
-    if (request.method === "POST" && url.pathname === "/upload-export") {
-      if (!authorized(request)) return json(response, 401, { error: "Unauthorized" });
-      const headerFilename = decodeURIComponent(String(request.headers["x-filename"] ?? ""));
-      const filename = safeFilename(headerFilename || `uploaded-export-${Date.now()}.zip`);
-      if (!filename.toLowerCase().endsWith(".zip")) return json(response, 400, { error: "Only ZIP exports are accepted" });
-      const content = await readBuffer(request);
-      if (!content.length) return json(response, 400, { error: "Uploaded file is empty" });
-      const target = path.join(downloadsDir, filename);
-      await writeFile(target, content);
-      setJob("uploaded_export_received", `Received ${path.basename(target)} from browser upload.`, { lastDownload: target });
-      return json(response, 200, { ok: true, path: target, job });
-    }
+    "POST /upload-export": async (request, response) => {
+      const name = zipName(decode(request.headers["x-filename"]));
+      await storeExport(name, limited(request, LIMITS.upload));
+      if (!job.running) setJob("export_received", `Received ${name}.`);
+      json(response, 200, { job });
+    },
 
-    if (request.method === "GET" && url.pathname === "/export/latest") {
-      const latest = await latestExportFile();
-      if (!latest) return json(response, 404, { error: "No export has been downloaded yet" });
+    "GET /export/latest": async (_request, response) => {
+      const latest = await latestExport();
+      if (!latest) throw new HttpError(404, "There is no export on the server yet.");
       response.writeHead(200, {
         "content-type": "application/zip",
-        "content-disposition": `attachment; filename="${path.basename(latest)}"`,
+        "content-length": latest.size,
+        "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(latest.name)}`,
+        "last-modified": latest.mtime.toUTCString(),
+        "cache-control": "no-store",
       });
-      return createReadStream(latest).pipe(response);
+      await pipeline(createReadStream(latest.file), response);
+    },
+
+    "POST /oura/connect": async (_request, response) => json(response, 200, { url: oura.authorizeUrl() }),
+
+    "POST /oura/daily": async (request, response) => {
+      const { start, end } = await readJson(request);
+      if (!isDate(start) || !isDate(end) || start > end) throw new HttpError(400, "Choose a valid date range.");
+      json(response, 200, await oura.daily(start, end));
+    },
+  };
+
+  async function ouraCallback(params, response) {
+    let result = "connected";
+    try {
+      await oura.finish(params.get("state"), params.get("code"));
+    } catch (error) {
+      if (!(error instanceof OuraError)) console.error(error);
+      result = "failed";
+    }
+    // Relative: works both behind /moira-agent and at the root of a domain.
+    response.writeHead(303, { location: `../../?oura=${result}`, "referrer-policy": "no-referrer" }).end();
+  }
+
+  async function handle(request, response) {
+    const url = new URL(request.url, "http://agent");
+    const page = request.method === "GET" && PAGE[url.pathname];
+    if (page) {
+      response.writeHead(200, { ...PAGE_HEADERS, "content-type": page[1] });
+      return response.end(await readFile(path.join(rootDir, page[0])));
     }
 
-    return json(response, 404, { error: "Not found" });
-  } catch (error) {
-    return json(response, 500, { error: error.message });
+    const route = url.pathname.replace(/^\/moira-agent(?=\/)/, "");
+    if (request.method === "GET" && route === "/health") return json(response, 200, { ok: true });
+    // Oura sends the browser here without the secret. The one-time `state` protects it.
+    if (request.method === "GET" && route === "/oura/callback") return ouraCallback(url.searchParams, response);
+
+    if (!timingSafeEqual(sha256(String(request.headers["x-moira-secret"] ?? "")), secretHash)) {
+      throw new HttpError(401, "Wrong or missing agent secret.");
+    }
+    const handler = routes[`${request.method} ${route}`];
+    if (!handler) throw new HttpError(404, "Not found");
+    return handler(request, response);
   }
-});
 
-server.listen(config.port, "127.0.0.1", () => {
-  console.log(`Oura export agent listening on 127.0.0.1:${config.port}`);
-});
-
-async function runExportJob() {
-  setJob("starting", "Opening persistent Oura browser session.", {
-    running: true,
-    startedAt: new Date().toISOString(),
-    error: null,
+  const server = http.createServer((request, response) => {
+    handle(request, response).catch((error) => {
+      const status = error instanceof HttpError ? error.status : error instanceof OuraError ? 502 : 500;
+      if (status === 500) console.error(error);
+      if (response.headersSent) return response.destroy();
+      if (!request.complete) response.setHeader("connection", "close");
+      return json(response, status, { error: status === 500 ? "Something went wrong. See the server log." : error.message });
+    });
   });
+  server.requestTimeout = 10 * 60_000;
+  return server;
+}
 
-  const context = await chromium.launchPersistentContext(profileDir, {
-    headless: config.headless,
-    acceptDownloads: true,
-    downloadsPath: downloadsDir,
-    viewport: { width: 1360, height: 900 },
-  });
+function sha256(value) {
+  return createHash("sha256").update(value).digest();
+}
 
+function isDate(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value ?? "") && !Number.isNaN(Date.parse(value));
+}
+
+function decode(value) {
   try {
-    const page = context.pages()[0] ?? (await context.newPage());
-    page.setDefaultTimeout(15_000);
-    await page.goto(exportUrl, { waitUntil: "domcontentloaded" });
-    await settlePage(page);
-    await ensureLoggedIn(page);
-
-    await page.waitForLoadState("networkidle", { timeout: 30_000 }).catch(() => {});
-    await page.goto(exportUrl, { waitUntil: "domcontentloaded" });
-    await settlePage(page);
-    await ensureLoggedIn(page);
-    await dismissCookiePrompts(page);
-    setJob("export_page", "Looking for export request or download controls.");
-
-    await captureDebug(page, "export-page");
-    const result = await requestOrDownloadExport(page);
-    if (result.status === "downloaded") {
-      setJob("downloaded", `Downloaded ${path.basename(result.path)}.`, { lastDownload: result.path });
-    } else if (result.status === "requested") {
-      setJob("requested", "Export request submitted. Oura may need time to prepare the file.");
-    } else if (result.status === "pending") {
-      setJob("pending", "Oura says the export request is pending.");
-    } else {
-      await captureDebug(page, "no-action");
-      throw new Error("Could not find an export request or download control on the Membership Hub page.");
-    }
-  } finally {
-    await context.close();
-    job.running = false;
-    job.updatedAt = new Date().toISOString();
-    await saveState();
+    return decodeURIComponent(String(value ?? ""));
+  } catch {
+    throw new HttpError(400, "Bad file name.");
   }
-}
-
-async function ensureLoggedIn(page) {
-  await dismissCookiePrompts(page);
-  if (await needsEmail(page)) {
-    setJob("email", `Submitting login email ${config.email}.`);
-    await fillEmail(page, config.email);
-    setJob("otp_wait", "Waiting for Oura login code.");
-    const otp = await waitForOtp();
-    await fillOtp(page, otp);
-    await settlePage(page);
-  }
-}
-
-async function settlePage(page) {
-  await page.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
-  await Promise.race([
-    emailInput(page).first().waitFor({ state: "visible", timeout: 5_000 }).catch(() => {}),
-    page.locator("body").getByText(/download|demande|request|export|membership/i).first().waitFor({ timeout: 5_000 }).catch(() => {}),
-  ]);
-  await page.waitForTimeout(500);
-}
-
-async function needsEmail(page) {
-  return (await emailInput(page).count()) > 0;
-}
-
-async function fillEmail(page, email) {
-  const input = emailInput(page).first();
-  await input.click();
-  await input.fill(email);
-  await clickFirst(page, [
-    /continue/i,
-    /sign in/i,
-    /log in/i,
-    /send/i,
-    /next/i,
-    /continuer/i,
-    /connexion/i,
-    /envoyer/i,
-    /suivant/i,
-  ]);
-}
-
-function emailInput(page) {
-  return page.locator(
-    [
-      'input[type="email"]',
-      'input[name*="email" i]',
-      'input[id*="email" i]',
-      'input[placeholder*="email" i]',
-      'input[autocomplete="email"]',
-    ].join(", "),
-  );
-}
-
-async function fillOtp(page, code) {
-  const oneTimeInput = page.locator('input[autocomplete="one-time-code"], input[name*="code" i]').first();
-  if ((await oneTimeInput.count()) > 0) {
-    await oneTimeInput.fill(code);
-  } else {
-    const digitInputs = page.locator('input[inputmode="numeric"], input[type="tel"], input[type="text"]');
-    const count = await digitInputs.count();
-    for (let index = 0; index < Math.min(count, code.length); index += 1) {
-      await digitInputs.nth(index).fill(code[index]);
-    }
-  }
-
-  await clickFirst(page, [/verify/i, /continue/i, /submit/i, /sign in/i, /v[eé]rifier/i, /continuer/i]).catch(() => {});
-  await page.waitForLoadState("networkidle", { timeout: 30_000 }).catch(() => {});
-}
-
-async function requestOrDownloadExport(page) {
-  const bodyText = await page.locator("body").innerText().catch(() => "");
-  if (/demande envoy[ée]e|request sent|en attente|pending/i.test(bodyText)) {
-    const download = await clickAndWaitForDownload(page, downloadPatterns());
-    if (download) return { status: "downloaded", path: download };
-    return { status: "pending" };
-  }
-
-  const download = await clickAndWaitForDownload(page, downloadPatterns());
-  if (download) return { status: "downloaded", path: download };
-
-  const downloadPromise = page.waitForEvent("download", { timeout: 45_000 }).catch(() => null);
-  const clicked = await clickFirst(page, requestPatterns()).catch(() => false);
-
-  if (!clicked) return { status: "no_action" };
-
-  const requestDownload = await downloadPromise;
-  if (!requestDownload) return { status: "requested" };
-
-  const target = path.join(downloadsDir, requestDownload.suggestedFilename());
-  await requestDownload.saveAs(target);
-  return { status: "downloaded", path: target };
-}
-
-async function clickAndWaitForDownload(page, patterns) {
-  const downloadPromise = page.waitForEvent("download", { timeout: 20_000 }).catch(() => null);
-  const clicked = await clickFirst(page, patterns).catch(() => false);
-  if (!clicked) return null;
-  const download = await downloadPromise;
-  if (!download) return null;
-  const target = path.join(downloadsDir, download.suggestedFilename());
-  await download.saveAs(target);
-  return target;
-}
-
-function downloadPatterns() {
-  return [
-    /download/i,
-    /download data/i,
-    /download export/i,
-    /t[eé]l[eé]charger/i,
-    /t[eé]l[eé]charger les donn[ée]es/i,
-    /indir/i,
-    /let[oö]lt/i,
-  ];
-}
-
-function requestPatterns() {
-  return [
-    /request/i,
-    /request data/i,
-    /request export/i,
-    /export/i,
-    /prepare/i,
-    /send/i,
-    /demander/i,
-    /demande/i,
-    /demander vos donn[ée]es/i,
-    /exporter/i,
-    /envoyer/i,
-    /iste/i,
-    /talep/i,
-    /k[eé]r/i,
-    /adat/i,
-  ];
-}
-
-async function clickFirst(page, patterns) {
-  for (const pattern of patterns) {
-    const locators = [
-      page.getByRole("button", { name: pattern }).first(),
-      page.getByRole("link", { name: pattern }).first(),
-      page.locator("button, a, [role='button']", { hasText: pattern }).first(),
-      page.getByText(pattern).first(),
-    ];
-
-    for (const locator of locators) {
-      if ((await locator.count()) > 0 && await locator.isVisible().catch(() => false)) {
-        if (await locator.isDisabled?.().catch(() => false)) continue;
-        await locator.click();
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-async function dismissCookiePrompts(page) {
-  await clickFirst(page, [/accept/i, /agree/i, /ok/i]).catch(() => {});
-}
-
-function waitForOtp() {
-  pendingOtp = null;
-  return new Promise((resolve, reject) => {
-    const started = Date.now();
-    const timer = setInterval(() => {
-      if (pendingOtp) {
-        const code = pendingOtp;
-        pendingOtp = null;
-        clearInterval(timer);
-        resolve(code);
-      } else if (Date.now() - started > 10 * 60 * 1000) {
-        clearInterval(timer);
-        reject(new Error("Timed out waiting for Oura OTP."));
-      }
-    }, 1000);
-  });
-}
-
-function authorized(request) {
-  if (config.secret && request.headers["x-moira-secret"] === config.secret) return true;
-  return config.allowEmailAuth && config.email && requestEmail(request) === config.email.toLowerCase();
-}
-
-function requestEmail(request) {
-  return String(request.headers["x-moira-email"] ?? "").trim().toLowerCase();
-}
-
-async function readJson(request) {
-  const chunks = [];
-  for await (const chunk of request) chunks.push(chunk);
-  if (!chunks.length) return {};
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-}
-
-async function readBuffer(request) {
-  const chunks = [];
-  for await (const chunk of request) chunks.push(chunk);
-  return Buffer.concat(chunks);
-}
-
-function json(response, status, payload) {
-  response.writeHead(status, { "content-type": "application/json" });
-  response.end(JSON.stringify(payload));
 }
 
 function safeFilename(value) {
-  return String(value)
-    .replace(/[/\\?%*:|"<>]/g, "-")
-    .replace(/\s+/g, "-")
-    .slice(0, 120);
-}
-
-function setJob(phase, message, extra = {}) {
-  Object.assign(job, extra, {
-    phase,
-    message,
-    updatedAt: new Date().toISOString(),
-  });
-  saveState().catch(() => {});
-}
-
-async function captureDebug(page, label) {
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const base = path.join(debugDir, `${stamp}-${label}`);
-  await writeFile(`${base}.txt`, await page.locator("body").innerText().catch((error) => String(error)));
-  await writeFile(`${base}.html`, await page.content().catch((error) => String(error)));
-  await page.screenshot({ path: `${base}.png`, fullPage: true }).catch(() => {});
-}
-
-async function latestExportFile() {
-  const files = await readdir(downloadsDir).catch(() => []);
-  const zipFiles = await Promise.all(
-    files
-      .filter((file) => file.toLowerCase().endsWith(".zip"))
-      .map(async (file) => {
-        const absolute = path.join(downloadsDir, file);
-        return { absolute, mtime: (await stat(absolute)).mtimeMs };
-      }),
+  return (
+    String(value)
+      .replace(/[^\p{L}\p{N}._-]+/gu, "-")
+      .replace(/^[.-]+/, "")
+      .slice(-120) || "oura-export.zip"
   );
-  return zipFiles.sort((a, b) => b.mtime - a.mtime)[0]?.absolute ?? null;
 }
 
-async function refreshLastDownload() {
-  const latest = await latestExportFile();
-  if (latest && latest !== job.lastDownload) {
-    job.lastDownload = latest;
-    job.updatedAt = new Date().toISOString();
-    await saveState();
-  }
+function zipName(value) {
+  const name = safeFilename(value || `oura-export-${Date.now()}.zip`);
+  if (!name.toLowerCase().endsWith(".zip")) throw new HttpError(400, "Only ZIP exports are accepted.");
+  return name;
 }
 
-async function loadState() {
-  if (!existsSync(stateFile)) return;
+async function isZip(file) {
+  const handle = await open(file);
   try {
-    const previous = JSON.parse(await import("node:fs/promises").then((fs) => fs.readFile(stateFile, "utf8")));
-    Object.assign(job, previous, { running: false });
-    if (previous.running || ["starting", "email", "otp_wait", "otp_received", "export_page"].includes(previous.phase)) {
-      job.phase = "interrupted";
-      job.message = "Previous agent run was interrupted before completion.";
-      job.updatedAt = new Date().toISOString();
-      await saveState();
-    }
-  } catch {
-    await saveState();
+    const { buffer } = await handle.read(Buffer.alloc(4), 0, 4, 0);
+    return buffer.equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+  } finally {
+    await handle.close();
   }
 }
 
-async function saveState() {
-  await writeFile(stateFile, JSON.stringify(job, null, 2));
+async function* limited(request, limit) {
+  // Checked first, because breaking off in the middle closes the connection without an answer.
+  if (Number(request.headers["content-length"]) > limit) throw new HttpError(413, "This file is too large.");
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > limit) throw new HttpError(413, "This file is too large.");
+    yield chunk;
+  }
+}
+
+async function readJson(request, limit = LIMITS.json) {
+  const chunks = [];
+  for await (const chunk of limited(request, limit)) chunks.push(chunk);
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    if (value && typeof value === "object") return value;
+  } catch {
+    // Reported below.
+  }
+  throw new HttpError(400, "Expected a JSON object.");
+}
+
+function json(response, status, payload) {
+  response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  response.end(JSON.stringify(payload));
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.umask(0o077);
+  const config = configFrom(process.env);
+  try {
+    const server = await createAgent(config);
+    server.listen(config.port, "127.0.0.1", () => console.log(`Moira: http://127.0.0.1:${config.port}`));
+  } catch (error) {
+    console.error(error.message);
+    process.exit(1);
+  }
+  process.on("SIGTERM", () => process.exit(0));
 }

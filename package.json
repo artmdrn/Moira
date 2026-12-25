@@ -1,13 +1,17 @@
 {
   "name": "moira-oura-dashboard",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "node --check app.js && node --check server/oura-agent.mjs",
-    "agent": "node server/oura-agent.mjs"
+    "start": "node --env-file-if-exists=.env server/oura-agent.mjs",
+    "agent": "npm start",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "playwright": "^1.53.0"
+  },
+  "engines": {
+    "node": ">=22.9"
   }
 }

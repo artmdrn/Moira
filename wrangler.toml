@@ -1,0 +1,9 @@
+# npx wrangler deploy
+# npx wrangler secret put MOIRA_AGENT_SECRET
+# npx wrangler secret put EXPORT_EMAIL_TOKEN     # optional
+name = "moira-email"
+main = "cloudflare-email-worker.js"
+compatibility_date = "2026-01-01"
+# Keep the variables that were set in the Cloudflare dashboard:
+# MOIRA_AGENT_URL, FALLBACK_EMAIL, CODE_FORWARD_EMAIL
+keep_vars = true

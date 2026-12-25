@@ -1,240 +1,236 @@
+// Cloudflare Email Worker for the mailbox that receives Oura's login codes. One file without
+// dependencies: paste it into the dashboard or run `npx wrangler deploy`.
+//
+// - every message goes on to FALLBACK_EMAIL
+// - messages with a login code also go to CODE_FORWARD_EMAIL (for autocomplete on a phone)
+// - Oura's code and "your data is ready" reach Moira's server
+// - a ZIP export is imported only if the subject contains EXPORT_EMAIL_TOKEN. A sender's address can
+//   be forged, so without that word anyone could put invented health data into your dashboard.
+
 export default {
   async email(message, env) {
-    const text = await new Response(message.raw).text();
+    const mail = parseMail(await binaryString(message.raw));
+    const text = normalize(`${mail.subject}\n${mail.text}`);
     const codes = extractCodes(text);
-    const ouraReady = isOuraReadyEmail(text);
-    const ouraCode = ouraReady ? null : extractOuraCode(text, codes);
-    const headers = parseHeaders(text);
-    const debugExport = isDebugExportEmail(headers.subject);
-    const exportAttachment = extractFirstZipAttachment(text);
-    const shouldImportAttachment = exportAttachment && isOuraExportAttachmentEmail(headers, text);
-    const codeForwardEmail = env.CODE_FORWARD_EMAIL || "";
-    const fallbackEmail = env.FALLBACK_EMAIL || "";
-    const tasks = [
-      reportEmailEvent(env, {
-        from: headers.from,
-        subject: headers.subject,
-        codes: codes.length,
+    const fromOura = /\boura(ring)?\b/.test(`${normalize(mail.from)} ${text}`);
+    const ouraReady = fromOura && isReadyNotice(text);
+    const ouraCode = fromOura && !ouraReady ? codes[0] : undefined;
+    const exportZip = hasToken(mail.subject, env.EXPORT_EMAIL_TOKEN) ? mail.zip : undefined;
+
+    const calls = [
+      tellMoira(env, "/email-event", {
+        from: mail.from,
+        subject: exportZip ? "Oura export" : mail.subject, // the real subject contains the token
         ouraCode: Boolean(ouraCode),
         ouraReady,
-        attachmentReceived: Boolean(shouldImportAttachment),
+        attachmentReceived: Boolean(exportZip),
       }),
     ];
+    if (exportZip) calls.push(tellMoira(env, "/debug-export", exportZip));
+    if (ouraCode) calls.push(tellMoira(env, "/otp", { code: ouraCode }));
+    if (ouraReady) calls.push(tellMoira(env, "/start", {}));
 
-    if ((debugExport && exportAttachment) || shouldImportAttachment) {
-      tasks.push(sendDebugExport(env, exportAttachment));
-      if (fallbackEmail) tasks.push(message.forward(fallbackEmail));
-      await Promise.allSettled(tasks);
-      return;
+    const targets = new Set([env.FALLBACK_EMAIL, codes.length ? env.CODE_FORWARD_EMAIL : ""].filter(Boolean));
+    const forwards = [...targets].map((address) => message.forward(address));
+
+    await Promise.allSettled(calls);
+    const results = await Promise.allSettled(forwards);
+    // Better a bounce that the sender sees than a message that silently disappears.
+    if (!results.some((result) => result.status === "fulfilled")) {
+      for (const { reason } of results) console.error("Forwarding failed:", reason);
+      message.setReject("This mailbox cannot deliver mail at the moment.");
     }
-
-    if (!codes.length) {
-      if (ouraReady) tasks.push(startMoiraAgent(env));
-      if (fallbackEmail) tasks.push(message.forward(fallbackEmail));
-      await Promise.allSettled(tasks);
-      return;
-    }
-
-    const forwardTargets = [...new Set([fallbackEmail, codeForwardEmail].filter(Boolean))];
-    tasks.push(...forwardTargets.map((email) => message.forward(email)));
-
-    if (ouraCode) {
-      tasks.push(
-        fetch(`${env.MOIRA_AGENT_URL}/otp`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-moira-secret": env.MOIRA_AGENT_SECRET,
-          },
-          body: JSON.stringify({ code: ouraCode }),
-        }),
-      );
-    }
-
-    if (ouraReady) tasks.push(startMoiraAgent(env));
-
-    await Promise.allSettled(tasks);
   },
 };
 
-function extractOuraCode(text, codes) {
-  const ouraWindow = text.match(/oura[\s\S]{0,1200}/i);
-  if (ouraWindow) {
-    const [code] = extractCodes(ouraWindow[0]);
-    if (code) return code;
+async function tellMoira(env, path, body) {
+  try {
+    const response = await fetch(`${env.MOIRA_AGENT_URL.replace(/\/+$/, "")}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-moira-secret": env.MOIRA_AGENT_SECRET },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) console.warn(`Moira answered ${response.status} to ${path}`);
+  } catch (error) {
+    console.error(`Moira does not answer to ${path}:`, error);
   }
-  return /oura/i.test(text) ? codes[0] : null;
 }
 
-function isOuraReadyEmail(text) {
-  const normalized = normalizeText(text);
-
-  return (
-    normalized.includes("oura") &&
-    [
-      /ready to download/,
-      /data is ready/,
-      /download in membership hub/,
-      /donnees.*pretes/,
-      /telecharge.*espace abonnement/,
-      /telecharge.*membership hub/,
-      /verileriniz.*hazir/,
-      /indirilmeye hazir/,
-      /adatai.*letolthet/,
-      /letoltesre kesz/,
-    ].some((pattern) => pattern.test(normalized))
-  );
+function hasToken(subject, token) {
+  return Boolean(token) && token.length >= 8 && subject.includes(token);
 }
 
-async function startMoiraAgent(env) {
-  return fetch(`${env.MOIRA_AGENT_URL}/start`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-moira-secret": env.MOIRA_AGENT_SECRET,
-    },
-    body: "{}",
-  });
+// ── What a message says ─────────────────────────────────────────────────────
+
+function isReadyNotice(text) {
+  return [
+    /ready to download/,
+    /data is ready/,
+    /download in membership hub/,
+    /donnees.*pretes/,
+    /telecharge.*espace abonnement/,
+    /telecharge.*membership hub/,
+    /verileriniz.*hazir/,
+    /indirilmeye hazir/,
+    /adatai.*letolthet/,
+    /letoltesre kesz/,
+  ].some((pattern) => pattern.test(text));
 }
 
-async function reportEmailEvent(env, event) {
-  return fetch(`${env.MOIRA_AGENT_URL}/email-event`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-moira-secret": env.MOIRA_AGENT_SECRET,
-    },
-    body: JSON.stringify(event),
-  });
+/** Likely login codes, the most likely first. Expects normalized text. */
+function extractCodes(text) {
+  const keyword =
+    "(?:code|otp|passcode|verification|verify|login|security|authentication|one-time|one time|2fa|" +
+    "kod|jelszo|ellenorzo|hitelesit|guvenlik|dogrulama|tek kullan[iı]ml[iı]k|giris)";
+  if (!new RegExp(keyword).test(text)) return [];
+  const found = [
+    ...[...text.matchAll(new RegExp(`${keyword}.{0,80}?\\b([0-9](?:[ .-]?[0-9]){3,7})\\b`, "g"))].map((m) => m[1]),
+    ...[...text.matchAll(/\b[0-9]{4,8}\b/g)].map((m) => m[0]),
+  ];
+  const codes = found.map((value) => value.replace(/\D/g, "")).filter((value) => !/^(19|20)\d{2}$/.test(value));
+  return [...new Set(codes)];
 }
 
-async function sendDebugExport(env, attachment) {
-  return fetch(`${env.MOIRA_AGENT_URL}/debug-export`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-moira-secret": env.MOIRA_AGENT_SECRET,
-    },
-    body: JSON.stringify(attachment),
-  });
+function normalize(text) {
+  return text
+    .normalize("NFD")
+    .replace(/[\p{Diacritic}\u200B-\u200D\uFEFF]/gu, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
 }
 
-function isDebugExportEmail(subject) {
-  return /moira.*debug.*export|debug.*moira.*export|moira.*export/i.test(subject);
-}
+// ── MIME ────────────────────────────────────────────────────────────────────
 
-function isOuraExportAttachmentEmail(headers, raw) {
-  const subject = normalizeText(headers.subject);
-  const from = normalizeText(headers.from);
-  const filenames = attachmentFilenames(raw).map(normalizeText).join(" ");
-
-  return (
-    /ouraring|oura/.test(from) ||
-    /moira|oura|export|data|adat|veri|donnee|download/.test(subject) ||
-    /oura|export|data/.test(filenames)
-  );
-}
-
-function attachmentFilenames(raw) {
-  return [...raw.matchAll(/filename\*?=(?:"([^"]+)"|([^;\r\n]+))/gi)]
-    .map((match) => decodeMimeWords(match[1] || match[2] || "").replace(/^utf-8''/i, ""))
-    .filter(Boolean);
-}
-
-function extractFirstZipAttachment(raw) {
-  const headerText = raw.split(/\r?\n\r?\n/, 1)[0] ?? "";
-  const boundary = headerText.match(/boundary="?([^";\r\n]+)"?/i)?.[1];
-  if (!boundary) return null;
-
-  const parts = raw.split(`--${boundary}`);
-  for (const part of parts) {
-    if (!/content-disposition:\s*attachment/i.test(part)) continue;
-    if (!/filename="?[^"\r\n]*\.zip"?/i.test(part)) continue;
-
-    const filename = part.match(/filename="?([^"\r\n;]+)"?/i)?.[1] || `debug-export-${Date.now()}.zip`;
-    const body = part.split(/\r?\n\r?\n/).slice(1).join("\n\n");
-    const contentBase64 = body
-      .replace(/\r?\n--$/g, "")
-      .replace(/\s/g, "");
-
-    if (contentBase64) return { filename, contentBase64 };
+async function binaryString(stream) {
+  const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  let result = "";
+  for (let index = 0; index < bytes.length; index += 8192) {
+    result += String.fromCharCode(...bytes.subarray(index, index + 8192));
   }
-
-  return null;
+  return result;
 }
 
-function parseHeaders(raw) {
-  const headerText = raw.split(/\r?\n\r?\n/, 1)[0] ?? "";
-  const unfolded = headerText.replace(/\r?\n[ \t]+/g, " ");
+function parseMail(raw) {
+  const { headers } = splitEntity(raw);
+  const parts = leafParts(raw);
+  const inline = parts.filter((part) => !part.filename);
+  const plain = inline.filter((part) => part.type === "text/plain").map(partText);
+  const html = inline.filter((part) => part.type === "text/html").map((part) => htmlToText(partText(part)));
+  const zip = parts.find((part) => /\.zip$/i.test(part.filename));
   return {
-    from: unfolded.match(/^from:\s*(.+)$/im)?.[1] ?? "",
-    subject: decodeMimeWords(unfolded.match(/^subject:\s*(.+)$/im)?.[1] ?? ""),
+    from: decodeWords(headers.get("from") ?? ""),
+    subject: decodeWords(headers.get("subject") ?? ""),
+    text: (plain.some((text) => text.trim()) ? plain : html).join("\n"),
+    zip: zip && { filename: zip.filename, contentBase64: toBase64(zip) },
   };
 }
 
-function decodeMimeWords(value) {
-  return value.replace(/=\?utf-8\?([qb])\?([^?]+)\?=/gi, (_, encoding, encoded) => {
-    if (encoding.toLowerCase() === "b") {
-      const binary = atob(encoded);
-      return new TextDecoder().decode(Uint8Array.from(binary, (char) => char.charCodeAt(0)));
-    }
+function splitEntity(source) {
+  const [separator] = source.match(/\r?\n\r?\n/) ?? [""];
+  const end = separator ? source.indexOf(separator) : source.length;
+  const headers = new Map();
+  for (const line of source.slice(0, end).replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/)) {
+    const [, name, value] = line.match(/^([^:\s]+):\s*(.*)$/) ?? [];
+    if (name && !headers.has(name.toLowerCase())) headers.set(name.toLowerCase(), value);
+  }
+  return { headers, body: source.slice(end + separator.length) };
+}
 
-    const escaped = encoded
-      .replace(/_/g, " ")
-      .replace(/=([a-f0-9]{2})/gi, (_, hex) => `%${hex}`);
+function leafParts(source, depth = 0) {
+  const { headers, body } = splitEntity(source);
+  const contentType = headers.get("content-type") ?? "text/plain";
+  const type = contentType.split(";", 1)[0].trim().toLowerCase();
+  const boundary = parameter(contentType, "boundary");
+
+  if (type.startsWith("multipart/") && boundary && depth < 10) {
+    const escaped = boundary.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const [content] = `\n${body}`.split(new RegExp(`\\r?\\n--${escaped}--`));
+    return content
+      .split(new RegExp(`\\r?\\n--${escaped}[ \\t]*(?=\\r?\\n)`))
+      .slice(1)
+      .flatMap((part) => leafParts(part.replace(/^\r?\n/, ""), depth + 1));
+  }
+
+  const filename = parameter(headers.get("content-disposition") ?? "", "filename") || parameter(contentType, "name");
+  return [
+    {
+      type,
+      charset: parameter(contentType, "charset") || "utf-8",
+      encoding: (headers.get("content-transfer-encoding") ?? "").trim().toLowerCase(),
+      filename: decodeWords(filename),
+      body,
+    },
+  ];
+}
+
+function parameter(header, name) {
+  const extended = header.match(new RegExp(`;\\s*${name}\\*=[^']*'[^']*'([^;\\s]+)`, "i"));
+  if (extended) {
     try {
-      return decodeURIComponent(escaped);
+      return decodeURIComponent(extended[1]);
     } catch {
-      return encoded;
+      return extended[1];
     }
-  });
-}
-
-function extractCodes(text) {
-  const normalized = normalizeText(text)
-    .replace(/=\r?\n/g, "")
-    .replace(/[\u200B-\u200D\uFEFF]/g, "")
-    .replace(/\s+/g, " ");
-
-  const candidates = [];
-  const keywordPattern =
-    "(?:code|otp|passcode|verification|verify|login|security|authentication|one-time|one time|2fa|k[oó]d|jelsz[oó]|ellen[oő]rz[oő]|hiteles[ií]t|g[üu]venlik|do[gğ]rulama|tek kullan[iı]ml[iı]k|giri[sş])";
-  const nearKeyword = new RegExp(`${keywordPattern}.{0,80}?([0-9][0-9\\\\s.-]{2,14}[0-9])`, "giu");
-
-  for (const match of normalized.matchAll(nearKeyword)) {
-    candidates.push(cleanCode(match[1]));
   }
+  const plain = header.match(new RegExp(`;\\s*${name}=(?:"((?:[^"\\\\]|\\\\.)*)"|([^;\\s]+))`, "i"));
+  return plain ? (plain[1]?.replace(/\\(.)/g, "$1") ?? plain[2]) : "";
+}
 
-  for (const match of normalized.matchAll(/\b([0-9]{4,8})\b/g)) {
-    candidates.push(cleanCode(match[1]));
+function partText(part) {
+  let bytes = part.body;
+  if (part.encoding === "base64") bytes = fromBase64(bytes);
+  if (part.encoding === "quoted-printable") bytes = fromQuotedPrintable(bytes);
+  return decodeCharset(bytes, part.charset);
+}
+
+function toBase64(part) {
+  return part.encoding === "base64" ? part.body.replace(/\s/g, "") : btoa(part.body);
+}
+
+function fromBase64(value) {
+  try {
+    return atob(value.replace(/[^A-Za-z0-9+/=]/g, ""));
+  } catch {
+    return "";
   }
-
-  return [...new Set(candidates.filter(isLikelyCode))];
 }
 
-function cleanCode(value) {
-  return String(value).replace(/\D/g, "");
-}
-
-function isLikelyCode(value) {
-  return /^[0-9]{4,8}$/.test(value) && !/^(19|20)\d{2}$/.test(value);
-}
-
-function normalizeText(text) {
-  return decodeMimeWords(decodeHtml(text))
-    .replace(/<[^>]+>/g, " ")
-    .replace(/\s+/g, " ")
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "");
-}
-
-function decodeHtml(value) {
+function fromQuotedPrintable(value) {
   return value
+    .replace(/=[ \t]*\r?\n/g, "")
+    .replace(/=([0-9A-F]{2})/gi, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
+}
+
+function decodeCharset(binary, charset) {
+  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  try {
+    return new TextDecoder(charset).decode(bytes);
+  } catch {
+    return new TextDecoder().decode(bytes);
+  }
+}
+
+/** =?utf-8?Q?...?= in headers */
+function decodeWords(value) {
+  return value
+    .replace(/(=\?[^?]+\?[qb]\?[^?]*\?=)\s+(?==\?)/gi, "$1")
+    .replace(/=\?([^?*]+)(?:\*[^?]*)?\?([qb])\?([^?]*)\?=/gi, (_, charset, encoding, encoded) =>
+      decodeCharset(
+        encoding.toLowerCase() === "b" ? fromBase64(encoded) : fromQuotedPrintable(encoded.replace(/_/g, " ")),
+        charset,
+      ),
+    );
+}
+
+function htmlToText(html) {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(style|script|head)\b[\s\S]*?<\/\1\s*>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
-    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
-    .replace(/&#x([a-f0-9]+);/gi, (_, code) => String.fromCharCode(Number.parseInt(code, 16)));
+    .replace(/&#(\d{1,6});/g, (_, code) => String.fromCodePoint(Math.min(Number(code), 0x10ffff)))
+    .replace(/&#x([a-f0-9]{1,5});/gi, (_, code) => String.fromCodePoint(Number.parseInt(code, 16)))
+    .replace(/&amp;/gi, "&");
 }

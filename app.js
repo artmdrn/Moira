@@ -1,52 +1,24 @@
-const state = {
-  records: loadStoredRecords(),
-  metric: "sleep_score",
-  days: 14,
-};
+const { METRICS, cleanRecords, isRelevantExportEntry, lastDays, mergeRecords, parseOuraApi, parseOuraExport } =
+  globalThis.Moira;
 
 const metricLabels = {
   sleep_score: "Sleep score",
   readiness_score: "Readiness score",
   activity_score: "Activity score",
   resting_heart_rate: "Resting HR",
-  hrv_balance: "HRV",
+  hrv: "HRV",
   temperature_deviation: "Temp deviation",
 };
 
-const selectors = {
-  fileInput: document.querySelector("#fileInput"),
-  ouraToken: document.querySelector("#ouraToken"),
-  startDate: document.querySelector("#startDate"),
-  endDate: document.querySelector("#endDate"),
-  syncOura: document.querySelector("#syncOura"),
-  syncStatus: document.querySelector("#syncStatus"),
-  agentEmail: document.querySelector("#agentEmail"),
-  saveAgentEmail: document.querySelector("#saveAgentEmail"),
-  clearAgentEmail: document.querySelector("#clearAgentEmail"),
-  ouraOtp: document.querySelector("#ouraOtp"),
-  startAgent: document.querySelector("#startAgent"),
-  submitOtp: document.querySelector("#submitOtp"),
-  importLatest: document.querySelector("#importLatest"),
-  uploadSelected: document.querySelector("#uploadSelected"),
-  agentStatus: document.querySelector("#agentStatus"),
-  metricSelect: document.querySelector("#metricSelect"),
-  rangeButtons: [...document.querySelectorAll(".range-button")],
-  daysLoaded: document.querySelector("#daysLoaded"),
-  metricAverage: document.querySelector("#metricAverage"),
-  bestDay: document.querySelector("#bestDay"),
-  latestValue: document.querySelector("#latestValue"),
-  chartTitle: document.querySelector("#chartTitle"),
-  chart: document.querySelector("#trendChart"),
-  dataRows: document.querySelector("#dataRows"),
-  loadSample: document.querySelector("#loadSample"),
-  clearData: document.querySelector("#clearData"),
+const state = {
+  records: cleanRecords(load("moira.records", [])),
+  metric: "sleep_score",
+  days: 14,
+  autoSynced: false,
 };
 
-const ouraEndpoints = [
-  { name: "daily_sleep", path: "daily_sleep" },
-  { name: "daily_readiness", path: "daily_readiness" },
-  { name: "daily_activity", path: "daily_activity" },
-];
+const $ = (id) => document.getElementById(id);
+const rangeButtons = [...document.querySelectorAll(".range-button")];
 
 const sampleRecords = [
   ["2026-05-01", 82, 78, 74, 53, 61, -0.1],
@@ -69,671 +41,306 @@ const sampleRecords = [
   readiness_score: readiness,
   activity_score: activity,
   resting_heart_rate: rhr,
-  hrv_balance: hrv,
+  hrv,
   temperature_deviation: temp,
 }));
 
-selectors.fileInput.addEventListener("change", async (event) => {
+// ── Import ─────────────────────────────────────────────────────────────────
+
+$("fileInput").addEventListener("change", async (event) => {
   const files = [...event.target.files];
-  const uploadOnly = selectors.fileInput.dataset.uploadOnly === "true";
-  const parsed = [];
-
-  try {
-    for (const file of files) {
-      appendRecords(parsed, await parseImportedFile(file));
+  const failures = [];
+  let count = 0;
+  for (const file of files) {
+    try {
+      const records = await parseFile(file);
+      if (!records.length) throw new Error("no daily records in this file");
+      addRecords(records);
+      count += records.length;
+    } catch (error) {
+      const damaged = file.name.toLowerCase().endsWith(".zip") && /zip/i.test(error.message);
+      failures.push(`${file.name}: ${damaged ? "this ZIP cannot be opened, download it again" : error.message}`);
     }
-
-    if (parsed.length) {
-      state.records = mergeRecords(state.records, parsed);
-      storeRecords();
-      render();
-    }
-  } catch (error) {
-    if (!uploadOnly && files.length === 1 && files[0].name.toLowerCase().endsWith(".zip") && agentEmail()) {
-      try {
-        await uploadExportToAgent(files[0]);
-        alert(`Could not parse locally, so I uploaded ${files[0].name} to the agent for debugging.`);
-      } catch (uploadError) {
-        alert(`Could not parse file: ${error.message}\nUpload also failed: ${uploadError.message}`);
-      }
-    } else if (!uploadOnly || !agentEmail()) {
-      alert(`Could not parse file: ${error.message}`);
-    }
-  } finally {
-    selectors.fileInput.dataset.uploadOnly = "";
-    event.target.value = "";
   }
+  event.target.value = "";
+  showStatus("importStatus", failures.length ? failures.join("\n") : `Imported ${count} daily records.`, failures.length);
 });
 
-selectors.metricSelect.addEventListener("change", (event) => {
+$("loadSample").addEventListener("click", () => addRecords(sampleRecords));
+
+$("clearData").addEventListener("click", () => {
+  if (state.records.length && !confirm("Remove all records from this browser?")) return;
+  state.records = [];
+  localStorage.removeItem("moira.lastAgentImport");
+  save("moira.records", state.records);
+  render();
+});
+
+async function parseFile(file) {
+  if (!file.name.toLowerCase().endsWith(".zip")) return parseOuraExport(await file.text(), file.name);
+  const zip = await JSZip.loadAsync(file);
+  const records = [];
+  for (const entry of Object.values(zip.files)) {
+    if (entry.dir || !isRelevantExportEntry(entry.name)) continue;
+    records.push(...parseOuraExport(await entry.async("text"), entry.name));
+  }
+  return records;
+}
+
+function addRecords(records) {
+  state.records = mergeRecords(state.records, records);
+  save("moira.records", state.records);
+  render();
+}
+
+// ── Server ─────────────────────────────────────────────────────────────────
+
+const secret = () => localStorage.getItem("moira.agentSecret") ?? "";
+
+async function server(path, { headers, ...options } = {}) {
+  let response;
+  try {
+    response = await fetch(`/moira-agent${path}`, { ...options, headers: { "x-moira-secret": secret(), ...headers } });
+  } catch {
+    throw new Error("Moira's server does not answer.");
+  }
+  if (response.ok) return response;
+  const payload = await response.json().catch(() => ({}));
+  if (response.status === 404 && !payload.error) throw new Error("There is no Moira server at this address.");
+  const error = new Error(payload.error ?? `The server answered ${response.status}.`);
+  error.status = response.status;
+  throw error;
+}
+
+const postJson = (path, body = {}) =>
+  server(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+/** Runs a click handler, with the button disabled meanwhile and errors shown to the user. */
+function onClick(id, action) {
+  $(id).addEventListener("click", async () => {
+    $(id).disabled = true;
+    try {
+      await action();
+    } catch (error) {
+      showStatus("serverStatus", error.message, true);
+    } finally {
+      $(id).disabled = false;
+    }
+  });
+}
+
+$("secretForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  localStorage.setItem("moira.agentSecret", $("agentSecret").value.trim());
+  $("agentSecret").value = "";
+  await refreshStatus();
+});
+
+onClick("forgetSecret", () => {
+  localStorage.removeItem("moira.agentSecret");
+  return refreshStatus();
+});
+
+onClick("connectOura", async () => {
+  const { url } = await (await postJson("/oura/connect")).json();
+  location.assign(url);
+});
+
+onClick("syncOura", () => syncOura($("startDate").value, $("endDate").value));
+
+onClick("startAgent", async () => {
+  await postJson("/start");
+  await refreshStatus();
+});
+
+onClick("submitOtp", async () => {
+  await postJson("/otp", { code: $("ouraOtp").value });
+  $("ouraOtp").value = "";
+  await refreshStatus();
+});
+
+onClick("importLatest", importLatestExport);
+
+async function syncOura(start, end) {
+  showStatus("serverStatus", "Syncing with Oura…");
+  const records = parseOuraApi(await (await postJson("/oura/daily", { start, end })).json());
+  addRecords(records);
+  showStatus("serverStatus", `Synced ${new Set(records.map((record) => record.date)).size} days from Oura.`);
+}
+
+async function importLatestExport() {
+  showStatus("serverStatus", "Fetching the latest export…");
+  const blob = await (await server("/export/latest")).blob();
+  const records = await parseFile(new File([blob], "oura-export.zip"));
+  if (!records.length) throw new Error("The latest export has no daily records.");
+  addRecords(records);
+  showStatus("serverStatus", `Imported ${records.length} daily records from the latest export.`);
+}
+
+async function refreshStatus() {
+  const connected = Boolean(secret());
+  $("secretForm").hidden = connected;
+  $("serverControls").hidden = !connected;
+  if (!connected) return showStatus("serverStatus", "Optional. Enter the secret of your own Moira server to sync.");
+
+  try {
+    const { job, latestExport, oura } = await (await server("/status")).json();
+    $("connectOura").hidden = !oura.configured;
+    $("connectOura").textContent = oura.connected ? "Reconnect Oura" : "Connect Oura";
+    $("syncRow").hidden = !oura.connected;
+    $("importLatest").hidden = !latestExport;
+    $("otpRow").hidden = job.phase !== "otp_wait";
+    if (job.phase !== "idle") {
+      showStatus("exportStatus", `${job.message} (${new Date(job.updatedAt).toLocaleString()})`, job.phase === "failed");
+    }
+
+    if (oura.connected && !state.autoSynced) {
+      state.autoSynced = true;
+      const newest = state.records.at(-1)?.date;
+      // A week of overlap: Oura still corrects recent days.
+      await syncOura(newest ? dayBefore(newest, 7) : $("startDate").value, $("endDate").value);
+    }
+    if (latestExport && localStorage.getItem("moira.lastAgentImport") !== latestExport.at) {
+      localStorage.setItem("moira.lastAgentImport", latestExport.at); // also when it fails: do not repeat it forever
+      await importLatestExport();
+    }
+  } catch (error) {
+    if (error.status === 401) {
+      localStorage.removeItem("moira.agentSecret");
+      await refreshStatus(); // back to the form
+    }
+    showStatus("serverStatus", error.message, true);
+  }
+}
+
+function showStatus(id, message, isError = false) {
+  $(id).textContent = message;
+  $(id).classList.toggle("error", Boolean(isError));
+}
+
+// ── View ───────────────────────────────────────────────────────────────────
+
+$("metricSelect").addEventListener("change", (event) => {
   state.metric = event.target.value;
   render();
 });
 
-selectors.rangeButtons.forEach((button) => {
+for (const button of rangeButtons) {
   button.addEventListener("click", () => {
     state.days = Number(button.dataset.days);
-    selectors.rangeButtons.forEach((item) => item.classList.toggle("active", item === button));
     render();
   });
-});
-
-selectors.loadSample.addEventListener("click", () => {
-  state.records = mergeRecords(state.records, sampleRecords);
-  storeRecords();
-  render();
-});
-
-selectors.clearData.addEventListener("click", () => {
-  state.records = [];
-  storeRecords();
-  render();
-});
-
-selectors.syncOura.addEventListener("click", async () => {
-  const token = selectors.ouraToken.value.trim();
-  if (!token) {
-    setSyncStatus("Paste an Oura personal access token first.", true);
-    selectors.ouraToken.focus();
-    return;
-  }
-
-  selectors.syncOura.disabled = true;
-  setSyncStatus("Syncing daily sleep, readiness, and activity from Oura...");
-
-  try {
-    const records = await fetchOuraDailyRecords(token, selectors.startDate.value, selectors.endDate.value);
-    state.records = mergeRecords(state.records, records);
-    storeRecords();
-    render();
-    setSyncStatus(`Synced ${records.length} daily records from Oura.`);
-  } catch (error) {
-    setSyncStatus(error.message, true);
-  } finally {
-    selectors.syncOura.disabled = false;
-  }
-});
-
-selectors.saveAgentEmail.addEventListener("click", async () => {
-  const email = selectors.agentEmail.value.trim().toLowerCase();
-  if (!email) {
-    setAgentStatus("Enter your Oura email first.", true);
-    selectors.agentEmail.focus();
-    return;
-  }
-
-  localStorage.setItem("moira.agentEmail", email);
-  localStorage.removeItem("moira.agentSecret");
-  setAgentStatus("Email saved on this device.");
-  await refreshAgentStatus();
-});
-
-selectors.clearAgentEmail.addEventListener("click", () => {
-  localStorage.removeItem("moira.agentEmail");
-  localStorage.removeItem("moira.agentSecret");
-  selectors.agentEmail.value = "";
-  setAgentStatus("Email cleared on this device.");
-});
-
-selectors.startAgent.addEventListener("click", async () => {
-  await callAgent("/start", { method: "POST" });
-  await refreshAgentStatus();
-});
-
-selectors.submitOtp.addEventListener("click", async () => {
-  const code = selectors.ouraOtp.value.trim();
-  if (!code) {
-    setAgentStatus("Enter the Oura login code first.", true);
-    selectors.ouraOtp.focus();
-    return;
-  }
-
-  await callAgent("/otp", {
-    method: "POST",
-    body: JSON.stringify({ code }),
-  });
-  selectors.ouraOtp.value = "";
-  await refreshAgentStatus();
-});
-
-selectors.importLatest.addEventListener("click", async () => {
-  await importLatestAgentExport({ force: true });
-});
-
-selectors.uploadSelected.addEventListener("click", () => {
-  selectors.fileInput.dataset.uploadOnly = "true";
-  selectors.fileInput.click();
-});
-
-async function importLatestAgentExport({ force = false } = {}) {
-  try {
-    setAgentStatus("Downloading latest export from the agent...");
-    const response = await fetch("/moira-agent/export/latest");
-    if (!response.ok) throw new Error(await response.text());
-    const blob = await response.blob();
-    const signature = `${blob.size}:${response.headers.get("last-modified") ?? ""}`;
-    if (!force && localStorage.getItem("moira.lastAgentImport") === signature) return;
-    const file = new File([blob], "oura-export.zip", { type: "application/zip" });
-    const records = await parseImportedFile(file);
-    state.records = mergeRecords(state.records, records);
-    storeRecords();
-    localStorage.setItem("moira.lastAgentImport", signature);
-    render();
-    setAgentStatus(`Imported ${records.length} records from latest agent export.`);
-  } catch (error) {
-    setAgentStatus(`Could not import latest export: ${error.message}`, true);
-  }
-}
-
-async function callAgent(path, options = {}) {
-  try {
-    setAgentStatus("Contacting export agent...");
-    const response = await fetch(`/moira-agent${path}`, {
-      ...options,
-      headers: {
-        "content-type": "application/json",
-        ...(agentEmail() ? { "x-moira-email": agentEmail() } : {}),
-        ...(options.headers ?? {}),
-      },
-    });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error ?? response.statusText);
-    setAgentStatus(payload.job?.message ?? "Agent request accepted.");
-    return payload;
-  } catch (error) {
-    setAgentStatus(error.message, true);
-    throw error;
-  }
-}
-
-function agentEmail() {
-  return (selectors.agentEmail.value.trim() || localStorage.getItem("moira.agentEmail") || "").toLowerCase();
-}
-
-async function refreshAgentStatus() {
-  try {
-    const response = await fetch("/moira-agent/status");
-    if (!response.ok) throw new Error("Agent is not reachable.");
-    const payload = await response.json();
-    const updated = payload.job?.updatedAt ? new Date(payload.job.updatedAt).toLocaleString() : "";
-    setAgentStatus(`${payload.job?.phase ?? "unknown"}: ${payload.job?.message ?? ""} ${updated}`.trim());
-    if (payload.job?.phase === "downloaded" || payload.job?.lastDownload) {
-      await importLatestAgentExport();
-    }
-  } catch {
-    setAgentStatus("Agent is not running on this server.", true);
-  }
-}
-
-function setAgentStatus(message, isError = false) {
-  selectors.agentStatus.textContent = message;
-  selectors.agentStatus.classList.toggle("error", isError);
-}
-
-async function parseImportedFile(file) {
-  if (selectors.fileInput.dataset.uploadOnly === "true") {
-    await uploadExportToAgent(file);
-    return [];
-  }
-
-  if (file.name.toLowerCase().endsWith(".zip")) {
-    return parseZipExport(file);
-  }
-
-  const text = await file.text();
-  return parseOuraExport(text, file.name);
-}
-
-async function uploadExportToAgent(file) {
-  if (!agentEmail()) {
-    setAgentStatus("Save your email before uploading an export.", true);
-    throw new Error("Missing email");
-  }
-
-  setAgentStatus(`Uploading ${file.name} to the agent...`);
-  const response = await fetch("/moira-agent/upload-export", {
-    method: "POST",
-    headers: {
-      "content-type": "application/octet-stream",
-      "x-filename": encodeURIComponent(file.name),
-      "x-moira-email": agentEmail(),
-    },
-    body: file,
-  });
-  const payload = await response.json();
-  if (!response.ok) throw new Error(payload.error ?? response.statusText);
-  localStorage.removeItem("moira.lastAgentImport");
-  setAgentStatus(payload.job?.message ?? `Uploaded ${file.name}.`);
-  return payload;
-}
-
-async function parseZipExport(file) {
-  if (!window.JSZip) {
-    throw new Error("ZIP import needs JSZip to load. Check the CDN script or import CSV/JSON files directly.");
-  }
-
-  const zip = await window.JSZip.loadAsync(file);
-  const records = [];
-  const entries = Object.values(zip.files).filter((entry) => !entry.dir && isRelevantExportEntry(entry.name));
-
-  for (const entry of entries) {
-    const text = await entry.async("text");
-    appendRecords(records, parseOuraExport(text, entry.name));
-  }
-
-  if (!records.length) {
-    throw new Error("No parseable Oura daily summary files were found in that ZIP export.");
-  }
-
-  return records;
-}
-
-function defaultDates() {
-  const end = new Date();
-  const start = new Date();
-  start.setDate(end.getDate() - 89);
-  return {
-    start: toDateInputValue(start),
-    end: toDateInputValue(end),
-  };
-}
-
-function toDateInputValue(date) {
-  const offsetDate = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
-  return offsetDate.toISOString().slice(0, 10);
-}
-
-async function fetchOuraDailyRecords(token, startDate, endDate) {
-  const params = new URLSearchParams({ start_date: startDate, end_date: endDate });
-  const endpointResults = await Promise.all(
-    ouraEndpoints.map(async (endpoint) => {
-      const response = await fetch(`https://api.ouraring.com/v2/usercollection/${endpoint.path}?${params}`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
-
-      if (!response.ok) {
-        const detail = await response.text();
-        throw new Error(`Oura ${endpoint.name} failed (${response.status}): ${detail || response.statusText}`);
-      }
-
-      const payload = await response.json();
-      return (payload.data ?? []).map((record) => normalizeOuraApiRecord(record, endpoint.name)).filter(Boolean);
-    }),
-  );
-
-  return endpointResults.flat();
-}
-
-function normalizeOuraApiRecord(source, endpointName) {
-  const base = normalizeRecord(source);
-  if (!base) return null;
-
-  if (endpointName === "daily_sleep") {
-    return {
-      date: base.date,
-      sleep_score: numberFrom(source.score),
-      resting_heart_rate: numberFrom(source.contributors?.resting_heart_rate ?? source.lowest_heart_rate),
-      hrv_balance: numberFrom(source.contributors?.hrv_balance ?? source.average_hrv),
-    };
-  }
-
-  if (endpointName === "daily_readiness") {
-    return {
-      date: base.date,
-      readiness_score: numberFrom(source.score),
-      temperature_deviation: numberFrom(source.temperature_deviation),
-    };
-  }
-
-  if (endpointName === "daily_activity") {
-    return {
-      date: base.date,
-      activity_score: numberFrom(source.score),
-    };
-  }
-
-  return base;
-}
-
-function parseOuraExport(text, fileName) {
-  const trimmed = text.trim();
-  if (!trimmed) return [];
-
-  if (fileName.toLowerCase().endsWith(".csv") || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) {
-    return parseCsv(trimmed).map((row) => normalizeExportRecord(row, fileName)).filter(Boolean);
-  }
-
-  const payload = JSON.parse(trimmed);
-  const arrays = collectArrays(payload);
-  const records = [];
-  for (const array of arrays) {
-    for (const record of array) {
-      const normalized = normalizeExportRecord(record, fileName);
-      if (normalized) records.push(normalized);
-    }
-  }
-  return records;
-}
-
-function appendRecords(target, source) {
-  for (const record of source) target.push(record);
-}
-
-function isRelevantExportEntry(fileName) {
-  const name = normalizeHeader(fileName);
-  return (
-    /\.(csv|json)$/i.test(fileName) &&
-    [
-      "dailyactivity",
-      "daily_activity",
-      "dailyreadiness",
-      "daily_readiness",
-      "dailysleep",
-      "daily_sleep",
-      "sleepmodel",
-      "sleep_model",
-    ].some((pattern) => name.includes(pattern))
-  );
-}
-
-function parseCsv(text) {
-  const delimiter = detectCsvDelimiter(text);
-  const rows = text.split(/\r?\n/).filter(Boolean).map((line) => splitCsvLine(line, delimiter));
-  const headers = rows.shift()?.map(normalizeHeader) ?? [];
-  return rows.map((row) =>
-    Object.fromEntries(headers.map((header, index) => [header, row[index]?.trim() ?? ""])),
-  );
-}
-
-function collectArrays(value) {
-  const arrays = [];
-  const stack = [value];
-  const seen = new WeakSet();
-
-  while (stack.length) {
-    const current = stack.pop();
-    if (!current || typeof current !== "object" || seen.has(current)) continue;
-    seen.add(current);
-
-    if (Array.isArray(current)) {
-      if (current.length && current.some((item) => item && typeof item === "object" && looksLikeOuraRecord(item))) {
-        arrays.push(current);
-        continue;
-      }
-      for (const item of current) stack.push(item);
-      continue;
-    }
-
-    for (const child of Object.values(current)) {
-      if (child && typeof child === "object") stack.push(child);
-    }
-  }
-
-  return arrays;
-}
-
-function looksLikeOuraRecord(value) {
-  const keys = Object.keys(value).map(normalizeHeader);
-  return keys.some((key) =>
-    [
-      "day",
-      "date",
-      "summary_date",
-      "timestamp",
-      "bedtime_start",
-      "score",
-      "sleep_score",
-      "readiness_score",
-      "activity_score",
-      "average_hrv",
-      "lowest_heart_rate",
-    ].includes(key),
-  );
-}
-
-function detectCsvDelimiter(text) {
-  const sample = text.split(/\r?\n/).find(Boolean) ?? "";
-  const delimiters = [",", ";", "\t"];
-  return delimiters
-    .map((delimiter) => ({ delimiter, count: splitCsvLine(sample, delimiter).length }))
-    .sort((a, b) => b.count - a.count)[0].delimiter;
-}
-
-function splitCsvLine(line, delimiter = ",") {
-  const cells = [];
-  let cell = "";
-  let quoted = false;
-
-  for (let index = 0; index < line.length; index += 1) {
-    const character = line[index];
-    const next = line[index + 1];
-
-    if (character === '"' && quoted && next === '"') {
-      cell += '"';
-      index += 1;
-    } else if (character === '"') {
-      quoted = !quoted;
-    } else if (character === delimiter && !quoted) {
-      cells.push(cell);
-      cell = "";
-    } else {
-      cell += character;
-    }
-  }
-
-  cells.push(cell);
-  return cells;
-}
-
-function normalizeHeader(header) {
-  return header
-    .trim()
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
-    .replace(/^\uFEFF/, "")
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-}
-
-function normalizeExportRecord(source, fileName) {
-  const normalizedSource = normalizeObjectKeys(source);
-  const record = normalizeRecord(normalizedSource);
-  if (!record) return null;
-
-  const context = normalizeHeader(fileName);
-  const genericScore = numberFrom(pick(normalizedSource, ["score", "value"]));
-
-  if (Number.isFinite(genericScore)) {
-    if (/readiness|daily_readiness|valmius|felkeszultseg|hazirlik/.test(context)) {
-      record.readiness_score ??= genericScore;
-      record.sleep_score = null;
-    } else if (/activity|daily_activity|aktivitas|aktivite/.test(context)) {
-      record.activity_score ??= genericScore;
-      record.sleep_score = null;
-    } else if (/sleep|daily_sleep|alvas|uyku|sommeil/.test(context)) {
-      record.sleep_score ??= genericScore;
-    }
-  }
-
-  return record;
-}
-
-function normalizeObjectKeys(source) {
-  const output = {};
-  for (const [key, value] of Object.entries(source)) {
-    output[normalizeHeader(key)] = value;
-  }
-  return output;
-}
-
-function normalizeRecord(source) {
-  const normalizedSource = normalizeObjectKeys(source);
-  const date = pick(normalizedSource, [
-    "day",
-    "date",
-    "summary_date",
-    "timestamp",
-    "bedtime_start",
-    "bedtime_start_delta",
-    "period_start",
-    "start_datetime",
-  ]);
-  if (!date) return null;
-
-  return {
-    date: String(date).slice(0, 10),
-    sleep_score: numberFrom(pick(normalizedSource, ["sleep_score", "score_sleep", "daily_sleep_score"])),
-    readiness_score: numberFrom(pick(normalizedSource, ["readiness_score", "score_readiness", "daily_readiness_score"])),
-    activity_score: numberFrom(pick(normalizedSource, ["activity_score", "score_activity", "daily_activity_score"])),
-    resting_heart_rate: numberFrom(
-      pick(normalizedSource, ["resting_heart_rate", "lowest_heart_rate", "average_heart_rate", "lowest_heart_rate_bpm"]),
-    ),
-    hrv_balance: numberFrom(pick(normalizedSource, ["hrv_balance", "average_hrv", "rmssd", "average_hrv_ms"])),
-    temperature_deviation: numberFrom(pick(normalizedSource, ["temperature_deviation", "temperature_delta", "temperature_trend_deviation"])),
-  };
-}
-
-function pick(source, keys) {
-  for (const key of keys) {
-    if (source[key] !== undefined && source[key] !== null && source[key] !== "") return source[key];
-  }
-  return undefined;
-}
-
-function numberFrom(value) {
-  if (value === undefined) return null;
-  const number = Number(String(value).replace(",", "."));
-  return Number.isFinite(number) ? number : null;
-}
-
-function mergeRecords(existing, incoming) {
-  const byDate = new Map(existing.map((record) => [record.date, record]));
-
-  incoming.forEach((record) => {
-    byDate.set(record.date, { ...(byDate.get(record.date) ?? {}), ...dropNulls(record) });
-  });
-
-  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
-}
-
-function dropNulls(record) {
-  return Object.fromEntries(Object.entries(record).filter(([, value]) => value !== null));
-}
-
-function filteredRecords() {
-  if (!state.days || state.records.length <= state.days) return state.records;
-  return state.records.slice(-state.days);
 }
 
 function render() {
-  const records = filteredRecords();
-  const metric = state.metric;
-  const values = records.filter((record) => Number.isFinite(record[metric]));
-  const average = values.length
-    ? values.reduce((sum, record) => sum + record[metric], 0) / values.length
-    : null;
-  const best = values.length ? [...values].sort((a, b) => b[metric] - a[metric])[0] : null;
-  const latest = values.at(-1);
+  const { metric } = state;
+  const records = lastDays(state.records, state.days);
+  const values = records.filter((record) => record[metric] !== null);
+  const average = values.length ? values.reduce((sum, record) => sum + record[metric], 0) / values.length : null;
+  // Low is good for a resting heart rate, and the temperature is best near zero.
+  const rank = (record) =>
+    metric === "resting_heart_rate"
+      ? -record[metric]
+      : metric === "temperature_deviation"
+        ? -Math.abs(record[metric])
+        : record[metric];
+  const best = values.toSorted((a, b) => rank(b) - rank(a))[0];
 
-  selectors.chartTitle.textContent = metricLabels[metric];
-  selectors.daysLoaded.textContent = String(state.records.length);
-  selectors.metricAverage.textContent = formatValue(average, metric);
-  selectors.bestDay.textContent = best ? best.date : "-";
-  selectors.latestValue.textContent = latest ? formatValue(latest[metric], metric) : "-";
-
+  document.body.classList.toggle("has-data", state.records.length > 0);
+  $("chartTitle").textContent = metricLabels[metric];
+  $("daysLoaded").textContent = String(state.records.length);
+  $("metricAverage").textContent = formatValue(average, metric);
+  $("bestDay").textContent = best?.date ?? "–";
+  $("latestValue").textContent = formatValue(values.at(-1)?.[metric], metric);
+  for (const button of rangeButtons) {
+    button.classList.toggle("active", Number(button.dataset.days) === state.days);
+    button.setAttribute("aria-pressed", String(Number(button.dataset.days) === state.days));
+  }
   renderTable(records);
-  drawChart(records, metric);
+  drawChart(values, metric);
 }
 
 function renderTable(records) {
-  if (!records.length) {
-    selectors.dataRows.innerHTML =
-      '<tr><td colspan="7" class="empty">Import an Oura export or load the sample data.</td></tr>';
-    return;
+  const rows = records.toReversed().map((record) => {
+    const row = document.createElement("tr");
+    row.append(...[record.date, ...METRICS.map((metric) => formatValue(record[metric], metric))].map(cell));
+    return row;
+  });
+  if (!rows.length) {
+    const empty = cell("Import an Oura export or load the sample data.");
+    empty.colSpan = METRICS.length + 1;
+    empty.className = "empty";
+    const row = document.createElement("tr");
+    row.append(empty);
+    rows.push(row);
   }
+  $("dataRows").replaceChildren(...rows);
+}
 
-  selectors.dataRows.innerHTML = records
-    .slice()
-    .reverse()
-    .map(
-      (record) => `<tr>
-        <td>${record.date}</td>
-        <td>${formatValue(record.sleep_score, "sleep_score")}</td>
-        <td>${formatValue(record.readiness_score, "readiness_score")}</td>
-        <td>${formatValue(record.activity_score, "activity_score")}</td>
-        <td>${formatValue(record.resting_heart_rate, "resting_heart_rate")}</td>
-        <td>${formatValue(record.hrv_balance, "hrv_balance")}</td>
-        <td>${formatValue(record.temperature_deviation, "temperature_deviation")}</td>
-      </tr>`,
-    )
-    .join("");
+function cell(text) {
+  const element = document.createElement("td");
+  element.textContent = text;
+  return element;
 }
 
 function drawChart(records, metric) {
-  const canvas = selectors.chart;
+  const canvas = $("trendChart");
+  // Draw at the size on screen, so that text and lines stay sharp and readable on a phone.
+  const scale = window.devicePixelRatio || 1;
+  const { width, height } = canvas.getBoundingClientRect();
+  canvas.width = Math.round(width * scale);
+  canvas.height = Math.round(height * scale);
   const context = canvas.getContext("2d");
-  const width = canvas.width;
-  const height = canvas.height;
-  const padding = { top: 30, right: 28, bottom: 54, left: 56 };
-  const points = records
-    .map((record) => ({ date: record.date, value: record[metric] }))
-    .filter((point) => Number.isFinite(point.value));
+  context.scale(scale, scale);
+  context.font = "13px system-ui, sans-serif";
 
-  context.clearRect(0, 0, width, height);
-  context.fillStyle = "#ffffff";
-  context.fillRect(0, 0, width, height);
-
+  const padding = { top: 16, right: 16, bottom: 32, left: 58 };
   drawGrid(context, width, height, padding);
+  context.fillStyle = "#647067";
 
+  const points = records.map((record) => ({ date: record.date, time: Date.parse(record.date), value: record[metric] }));
   if (points.length < 2) {
-    context.fillStyle = "#647067";
-    context.font = "28px system-ui";
     context.textAlign = "center";
-    context.fillText("Load data to draw a trend", width / 2, height / 2);
+    context.fillText(state.records.length ? "Not enough data for a trend" : "No data yet", width / 2, height / 2);
     return;
   }
 
-  const minValue = Math.min(...points.map((point) => point.value));
-  const maxValue = Math.max(...points.map((point) => point.value));
-  const span = maxValue - minValue || 1;
-  const yMin = minValue - span * 0.15;
-  const yMax = maxValue + span * 0.15;
-
-  const xFor = (index) =>
-    padding.left + (index / Math.max(points.length - 1, 1)) * (width - padding.left - padding.right);
+  const values = points.map((point) => point.value);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const margin = (max - min || 1) * 0.15;
+  const [first, last] = [points[0], points.at(-1)];
+  const xFor = ({ time }) =>
+    padding.left + ((time - first.time) / (last.time - first.time)) * (width - padding.left - padding.right);
   const yFor = (value) =>
-    padding.top + ((yMax - value) / (yMax - yMin)) * (height - padding.top - padding.bottom);
+    padding.top + ((max + margin - value) / (max - min + 2 * margin)) * (height - padding.top - padding.bottom);
 
   context.strokeStyle = "#1f7a5a";
-  context.lineWidth = 5;
+  context.lineWidth = 2.5;
   context.lineJoin = "round";
   context.beginPath();
-  points.forEach((point, index) => {
-    const x = xFor(index);
-    const y = yFor(point.value);
-    if (index === 0) context.moveTo(x, y);
-    else context.lineTo(x, y);
-  });
+  points.forEach((point, index) => context[index ? "lineTo" : "moveTo"](xFor(point), yFor(point.value)));
   context.stroke();
 
-  points.forEach((point, index) => {
-    context.beginPath();
-    context.fillStyle = "#235f9f";
-    context.arc(xFor(index), yFor(point.value), 6, 0, Math.PI * 2);
-    context.fill();
-  });
+  if (points.length <= 60) {
+    context.fillStyle = "#1f7a5a";
+    for (const point of points) {
+      context.beginPath();
+      context.arc(xFor(point), yFor(point.value), 3.5, 0, Math.PI * 2);
+      context.fill();
+    }
+  }
 
   context.fillStyle = "#647067";
-  context.font = "22px system-ui";
+  context.textBaseline = "middle";
+  context.textAlign = "right";
+  context.fillText(formatValue(max, metric), padding.left - 8, yFor(max));
+  if (max !== min) context.fillText(formatValue(min, metric), padding.left - 8, yFor(min));
+  context.textBaseline = "alphabetic";
   context.textAlign = "left";
-  context.fillText(formatValue(yMax, metric), 8, padding.top + 8);
-  context.fillText(formatValue(yMin, metric), 8, height - padding.bottom + 8);
-  context.textAlign = "center";
-  context.fillText(points[0].date.slice(5), padding.left, height - 16);
-  context.fillText(points.at(-1).date.slice(5), width - padding.right, height - 16);
+  context.fillText(first.date, padding.left, height - 8);
+  context.textAlign = "right";
+  context.fillText(last.date, width - padding.right, height - 8);
 }
 
 function drawGrid(context, width, height, padding) {
@@ -749,35 +356,57 @@ function drawGrid(context, width, height, padding) {
 }
 
 function formatValue(value, metric) {
-  if (!Number.isFinite(value)) return "-";
-  if (metric === "temperature_deviation") return `${value.toFixed(1)} C`;
+  if (!Number.isFinite(value)) return "–";
+  if (metric === "temperature_deviation") {
+    const rounded = Math.round(value * 10) / 10 || 0; // no "-0.0"
+    return `${rounded > 0 ? "+" : ""}${rounded.toFixed(1)} °C`;
+  }
   if (metric === "resting_heart_rate") return `${Math.round(value)} bpm`;
-  if (metric === "hrv_balance") return `${Math.round(value)} ms`;
+  if (metric === "hrv") return `${Math.round(value)} ms`;
   return String(Math.round(value));
 }
 
-function setSyncStatus(message, isError = false) {
-  selectors.syncStatus.textContent = message;
-  selectors.syncStatus.classList.toggle("error", isError);
-}
+// ── Helpers ────────────────────────────────────────────────────────────────
 
-function loadStoredRecords() {
+function load(key, fallback) {
   try {
-    const records = JSON.parse(localStorage.getItem("moira.records") ?? "[]");
-    return Array.isArray(records) ? records : [];
+    return JSON.parse(localStorage.getItem(key)) ?? fallback;
   } catch {
-    return [];
+    return fallback;
   }
 }
 
-function storeRecords() {
-  localStorage.setItem("moira.records", JSON.stringify(state.records));
+function save(key, value) {
+  localStorage.setItem(key, JSON.stringify(value));
 }
 
-const dates = defaultDates();
-selectors.startDate.value = dates.start;
-selectors.endDate.value = dates.end;
-selectors.agentEmail.value = localStorage.getItem("moira.agentEmail") || "";
-refreshAgentStatus();
-setInterval(refreshAgentStatus, 15_000);
+function today() {
+  const now = new Date();
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
+}
+
+function dayBefore(date, days) {
+  return new Date(Date.parse(date) - days * 86_400_000).toISOString().slice(0, 10);
+}
+
+// ── Start ──────────────────────────────────────────────────────────────────
+
+$("endDate").value = today();
+$("startDate").value = dayBefore(today(), 89);
+localStorage.removeItem("moira.agentEmail"); // an address was used as a password before
 render();
+new ResizeObserver(render).observe($("trendChart"));
+
+// Opened as a file there is no server to talk to.
+if (location.protocol === "file:") {
+  $("serverPanel").hidden = true;
+} else {
+  const outcome = new URLSearchParams(location.search).get("oura");
+  if (outcome) history.replaceState(null, "", location.pathname);
+  refreshStatus().then(() => {
+    if (outcome === "failed") showStatus("serverStatus", "Oura was not connected. Try again.", true);
+  });
+  setInterval(() => {
+    if (!document.hidden && secret()) refreshStatus();
+  }, 15_000);
+}

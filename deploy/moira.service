@@ -1,0 +1,23 @@
+# /etc/systemd/system/moira.service
+[Unit]
+Description=Moira, Oura dashboard
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=moira
+WorkingDirectory=/opt/moira
+ExecStart=/usr/bin/node --env-file=.env server/oura-agent.mjs
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/moira/data /opt/moira/downloads
+# Chromium wants a home it can write to
+Environment=HOME=/opt/moira/data
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/moira/browsers
+
+[Install]
+WantedBy=multi-user.target
